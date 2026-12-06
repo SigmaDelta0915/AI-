@@ -10,11 +10,57 @@ import {
   validateSafeImageProxyUrl,
 } from "./security";
 
+const GEMINI_MODEL_NAME = "gemini-2.5-flash";
+
+type GeminiCallStatus = "GEMINI_SUCCESS" | "GEMINI_FALLBACK" | "GEMINI_NOT_CONFIGURED";
+type GeminiFailureReason =
+  | "missing_api_key"
+  | "timeout"
+  | "empty_response"
+  | "invalid_json"
+  | "invalid_schema"
+  | "auth_or_permission"
+  | "rate_limit"
+  | "network_or_api_error";
+
+function classifyGeminiFailure(err: unknown): GeminiFailureReason {
+  const msg = String((err as any)?.message || "").toLowerCase();
+  const status = Number((err as any)?.status || (err as any)?.code || 0);
+
+  if (msg.includes("timed out") || msg.includes("timeout") || msg.includes("abort")) {
+    return "timeout";
+  }
+  if (msg.includes("empty response")) {
+    return "empty_response";
+  }
+  if (err instanceof SyntaxError || msg.includes("json")) {
+    return "invalid_json";
+  }
+  if (msg.includes("invalid_schema")) {
+    return "invalid_schema";
+  }
+  if (
+    status === 401 ||
+    status === 403 ||
+    msg.includes("api key") ||
+    msg.includes("api_key") ||
+    msg.includes("permission") ||
+    msg.includes("unauthorized") ||
+    msg.includes("forbidden")
+  ) {
+    return "auth_or_permission";
+  }
+  if (status === 429 || msg.includes("quota") || msg.includes("rate limit") || msg.includes("resource_exhausted")) {
+    return "rate_limit";
+  }
+  return "network_or_api_error";
+}
+
 // Initialize Gemini API client safely with lazy check
 let aiClient: GoogleGenAI | null = null;
 function getAi(): GoogleGenAI {
   if (!aiClient) {
-    const key = process.env.GEMINI_API_KEY;
+    const key = process.env.GEMINI_API_KEY?.trim();
     if (!key) {
       throw new Error("GEMINI_API_KEY environment variable is missing in secrets.");
     }
@@ -1323,12 +1369,17 @@ Sitemap: ${protocol}://${host}/sitemap.xml
       recommendations: Array<{ title: string; reason: string }>;
     };
 
-    if (process.env.GEMINI_API_KEY) {
+    let geminiStatus: GeminiCallStatus = "GEMINI_NOT_CONFIGURED";
+    let geminiDurationMs = 0;
+    let failureReason: GeminiFailureReason | undefined;
+
+    if (process.env.GEMINI_API_KEY?.trim()) {
+      const geminiStartedAt = Date.now();
       try {
         const ai = getAi();
         const geminiResponse = await withTimeout(
           ai.models.generateContent({
-            model: "gemini-2.5-flash",
+            model: GEMINI_MODEL_NAME,
             contents: promptText,
             config: {
               temperature: 0.85,
@@ -1385,13 +1436,29 @@ Sitemap: ${protocol}://${host}/sitemap.xml
         if (!aiText) {
           throw new Error("Gemini AI generated an empty response.");
         }
-        parsedResult = JSON.parse(aiText);
-      } catch (err: any) {
-        console.log("[Diagnosis Engine] Rule-based fallback applied:", err?.message || "fallback");
+        const candidate = JSON.parse(aiText);
+        if (
+          !candidate ||
+          typeof candidate.typeName !== "string" ||
+          !candidate.typeName.trim() ||
+          typeof candidate.typeDescription !== "string" ||
+          !Array.isArray(candidate.keyTraits) ||
+          !Array.isArray(candidate.recommendations)
+        ) {
+          throw new Error("invalid_schema");
+        }
+        parsedResult = candidate;
+        geminiDurationMs = Date.now() - geminiStartedAt;
+        geminiStatus = "GEMINI_SUCCESS";
+      } catch (err: unknown) {
+        geminiDurationMs = Date.now() - geminiStartedAt;
+        geminiStatus = "GEMINI_FALLBACK";
+        failureReason = classifyGeminiFailure(err);
         parsedResult = generateServerFallbackDiagnosis(normalizedScores, resolvedLang);
       }
     } else {
-      console.log("[Diagnosis Engine] Using smart rule-based diagnosis engine.");
+      geminiStatus = "GEMINI_NOT_CONFIGURED";
+      failureReason = "missing_api_key";
       parsedResult = generateServerFallbackDiagnosis(normalizedScores, resolvedLang);
     }
 
@@ -1507,6 +1574,20 @@ Sitemap: ${protocol}://${host}/sitemap.xml
         }
       }
 
+      const logPayload = {
+        event: "diagnose_gemini",
+        status: geminiStatus,
+        model: GEMINI_MODEL_NAME,
+        geminiDurationMs,
+        totalDurationMs: Date.now() - requestStartedAt,
+        ...(failureReason ? { reason: failureReason } : {}),
+      };
+      if (geminiStatus === "GEMINI_FALLBACK") {
+        console.warn(JSON.stringify(logPayload));
+      } else {
+        console.log(JSON.stringify(logPayload));
+      }
+
       res.json({
         typeName: parsedResult.typeName,
         typeDescription: parsedResult.typeDescription,
@@ -1514,9 +1595,18 @@ Sitemap: ${protocol}://${host}/sitemap.xml
         recommendations: resolvedRecommendations,
         createdAt: new Date().toISOString(),
       });
-    } catch (error: any) {
-      console.error("Diagnosis Error:", error);
-      res.status(500).json({ error: error.message || "An error occurred during diagnosis processing." });
+    } catch (error: unknown) {
+      console.error(
+        JSON.stringify({
+          event: "diagnose_unexpected_error",
+          status: geminiStatus,
+          model: GEMINI_MODEL_NAME,
+          geminiDurationMs,
+          totalDurationMs: Date.now() - requestStartedAt,
+          reason: classifyGeminiFailure(error),
+        })
+      );
+      res.status(500).json({ error: "An error occurred during diagnosis processing." });
     }
   });
 
