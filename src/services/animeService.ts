@@ -378,11 +378,14 @@ export async function getAnimeDetail(id: number, lang: "ja" | "en" = "ja"): Prom
 // AI Diagnosis API (Express Gemini Proxy -> Smart Client Fallback)
 // --------------------------------------------------------------------------
 export async function runDiagnosis(answers: { [key: number]: string }, categoryScores: { [key: string]: number }, lang: "ja" | "en" = "ja"): Promise<DiagnosisResult> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 11000);
   try {
     const res = await fetch("/api/diagnose", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ answers, categoryScores, lang }),
+      signal: controller.signal,
     });
 
     const parsed = await safeJsonResponse<DiagnosisResult>(res);
@@ -390,16 +393,18 @@ export async function runDiagnosis(answers: { [key: number]: string }, categoryS
       if (Array.isArray(parsed.data.recommendations)) {
         parsed.data.recommendations = parsed.data.recommendations.map(rec => ({
           ...rec,
-          media: rec.media ? ensureJapaneseAnimeData(rec.media) : null
+          media: rec.media ? ensureAnimeData(rec.media, lang) : null
         }));
       }
       return parsed.data;
     }
   } catch (err) {
-    console.warn("Backend /api/diagnose unreachable, running client-side diagnosis fallback engine...", err);
+    console.warn("Backend /api/diagnose unreachable or timed out, running client-side diagnosis fallback engine...", err);
+  } finally {
+    clearTimeout(timeoutId);
   }
 
-  // CLIENT-SIDE FALLBACK DIAGNOSIS GENERATOR (Runs seamlessly on Vercel / Static Hosting)
+  // CLIENT-SIDE FALLBACK DIAGNOSIS GENERATOR (Runs seamlessly on static hosting / timeout)
   return generateClientFallbackDiagnosis(categoryScores, lang);
 }
 
@@ -673,7 +678,7 @@ async function generateClientFallbackDiagnosis(categoryScores: { [key: string]: 
   // Resolve media for recommendations using client-side AniList search
   const recommendationsWithMedia: RecommendedAnime[] = await Promise.all(
     combinedTitles.map(async (item) => {
-      const mediaList = await searchAnime({ search: item.title, perPage: 1 });
+      const mediaList = await searchAnime({ search: item.title, perPage: 1, lang });
       return {
         title: item.title,
         reason: item.reason,

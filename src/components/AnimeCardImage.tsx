@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { AnimeMedia } from "../types";
-import { Film, Sparkles, Star } from "lucide-react";
+import { Film, Star } from "lucide-react";
+import { useLanguage } from "../context/LanguageContext";
 
 interface AnimeCardImageProps {
   anime: AnimeMedia;
@@ -13,13 +14,11 @@ export const AnimeCardImage: React.FC<AnimeCardImageProps> = ({
   className = "h-full w-full object-cover transition-transform duration-500 group-hover:scale-105",
   aspectRatio = "aspect-[2/3]",
 }) => {
+  const { lang } = useLanguage();
   const cover = anime.coverImage;
-  const primaryTitle =
-    anime.title?.native ||
-    anime.title?.userPreferred ||
-    anime.title?.romaji ||
-    anime.title?.english ||
-    "アニメ作品";
+  const primaryTitle = lang === "en"
+    ? (anime.title?.english || anime.title?.userPreferred || anime.title?.romaji || anime.title?.native || "Anime Title")
+    : (anime.title?.native || anime.title?.userPreferred || anime.title?.romaji || anime.title?.english || "アニメ作品");
 
   // Collect candidate original URLs
   const rawUrls: string[] = [];
@@ -66,13 +65,13 @@ export const AnimeCardImage: React.FC<AnimeCardImageProps> = ({
             <span className="text-[10px] font-bold text-gray-200">ANIME</span>
           </div>
           <span className="text-[10px] uppercase font-mono tracking-wider px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30">
-            {anime.genres?.[0] || "人気作品"}
+            {anime.genres?.[0] || (lang === "en" ? "Featured" : "人気作品")}
           </span>
         </div>
 
         <div className="my-auto text-center z-10 py-3 px-1">
           <div className="inline-block px-2 py-0.5 mb-2 rounded bg-white/10 backdrop-blur-md border border-white/10 text-[10px] text-gray-300 font-semibold">
-            {anime.startDate?.year ? `${anime.startDate.year}年作品` : "名作アニメ"}
+            {anime.startDate?.year ? (lang === "en" ? `${anime.startDate.year}` : `${anime.startDate.year}年作品`) : (lang === "en" ? "Classic Anime" : "名作アニメ")}
           </div>
           <h3 className="text-sm font-black text-white line-clamp-3 leading-snug drop-shadow-md tracking-tight">
             {primaryTitle}
@@ -85,7 +84,7 @@ export const AnimeCardImage: React.FC<AnimeCardImageProps> = ({
             <span>{anime.averageScore ? (anime.averageScore / 10).toFixed(1) : "8.5"}</span>
           </div>
           <span className="text-[10px] text-gray-400">
-            公式アニメ
+            {lang === "en" ? "Official Data" : "公式アニメ"}
           </span>
         </div>
       </div>

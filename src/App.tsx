@@ -8,6 +8,9 @@ import DetailView from "./components/DetailView";
 import SearchView from "./components/SearchView";
 import MyPageView from "./components/MyPageView";
 import AdminView from "./components/AdminView";
+import PrivacyPolicyView from "./components/PrivacyPolicyView";
+import AboutView from "./components/AboutView";
+import ContactView from "./components/ContactView";
 import { DiagnosisResult, DiagnosticHistory, AdConfiguration, Notice } from "./types";
 import { motion, AnimatePresence } from "motion/react";
 import { useLanguage } from "./context/LanguageContext";
@@ -22,8 +25,8 @@ const INITIAL_NOTICES: Notice[] = [
   },
   {
     id: "2",
-    title: "各種動画配信サービス（DMM TV・U-NEXT等）とのアフィリエイト連携開始",
-    content: "作品詳細ページからワンボタンで「DMM TV」「U-NEXT」「dアニメストア」等へ安全に遷移・無料体験登録ができる導線を開設しました。高水準の還元アフィリエイトでサイトをサポートします。",
+    title: "作品詳細ページから主要配信サービスの視聴ガイドにアクセス可能になりました",
+    content: "各アニメの詳細ページにて、DMM TV・U-NEXT・dアニメストア等の配信サービス情報を簡単に確認・アクセスいただけます。",
     date: "2026/07/15",
   },
 ];
@@ -60,6 +63,9 @@ export default function App() {
       if (path === "/diagnose" || path === "/diagnose/") return "diagnose";
       if (path === "/search" || path === "/search/") return "search";
       if (path === "/mypage" || path === "/mypage/") return "mypage";
+      if (path === "/privacy" || path === "/privacy/") return "privacy";
+      if (path === "/about" || path === "/about/") return "about";
+      if (path === "/contact" || path === "/contact/") return "contact";
       if (path.startsWith("/anime/")) return "detail";
       
       const hash = window.location.hash;
@@ -67,6 +73,9 @@ export default function App() {
       if (hash === "#diagnose") return "diagnose";
       if (hash === "#search") return "search";
       if (hash === "#mypage") return "mypage";
+      if (hash === "#privacy") return "privacy";
+      if (hash === "#about") return "about";
+      if (hash === "#contact") return "contact";
     } catch (e) {
       console.error("Failed to parse initial view from URL: ", e);
     }
@@ -123,6 +132,12 @@ export default function App() {
         window.history.pushState({ view: "search" }, "", "/search");
       } else if (currentView === "mypage" && path !== "/mypage") {
         window.history.pushState({ view: "mypage" }, "", "/mypage");
+      } else if (currentView === "privacy" && path !== "/privacy") {
+        window.history.pushState({ view: "privacy" }, "", "/privacy");
+      } else if (currentView === "about" && path !== "/about") {
+        window.history.pushState({ view: "about" }, "", "/about");
+      } else if (currentView === "contact" && path !== "/contact") {
+        window.history.pushState({ view: "contact" }, "", "/contact");
       } else if (currentView === "detail" && selectedAnimeId) {
         const detailPath = `/anime/${selectedAnimeId}`;
         if (path !== detailPath) {
@@ -147,6 +162,12 @@ export default function App() {
           setView("search");
         } else if (path === "/mypage") {
           setView("mypage");
+        } else if (path === "/privacy") {
+          setView("privacy");
+        } else if (path === "/about") {
+          setView("about");
+        } else if (path === "/contact") {
+          setView("contact");
         } else if (path.startsWith("/anime/")) {
           const idStr = path.replace("/anime/", "");
           const id = parseInt(idStr, 10);
@@ -188,14 +209,19 @@ export default function App() {
   const [diagnosisResult, setDiagnosisResult] = useState<DiagnosisResult | null>(null);
   const [searchState, setSearchState] = useState<{ search: string; genre: string }>({ search: "", genre: "" });
 
-  // Admin authentication state with SessionStorage persistence
-  const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(() => {
+  // Admin authentication token held strictly in React memory (never persisted in localStorage/sessionStorage)
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const isAdminAuthenticated = Boolean(adminToken);
+
+  // Purge any legacy plaintext sessionStorage keys from previous versions
+  useEffect(() => {
     try {
-      return sessionStorage.getItem("anime_diagnose_admin_auth") === "true";
+      sessionStorage.removeItem("anime_diagnose_admin_auth");
+      sessionStorage.removeItem("active_admin_passcode");
     } catch {
-      return false;
+      // Ignore storage access restrictions
     }
-  });
+  }, []);
 
   // Sync dark mode class and localStorage
   useEffect(() => {
@@ -222,7 +248,22 @@ export default function App() {
 
       const storedNotices = localStorage.getItem("anime_diagnose_notices");
       if (storedNotices) {
-        setNotices(JSON.parse(storedNotices));
+        const parsedNotices: Notice[] = JSON.parse(storedNotices);
+        let migrated = false;
+        const cleanedNotices = parsedNotices.map((n) => {
+          if (
+            n.id === "2" &&
+            (n.content.includes("高水準の還元アフィリエイト") || n.title.includes("アフィリエイト連携開始"))
+          ) {
+            migrated = true;
+            return INITIAL_NOTICES[1];
+          }
+          return n;
+        });
+        setNotices(cleanedNotices);
+        if (migrated) {
+          localStorage.setItem("anime_diagnose_notices", JSON.stringify(cleanedNotices));
+        }
       } else {
         setNotices(INITIAL_NOTICES);
         localStorage.setItem("anime_diagnose_notices", JSON.stringify(INITIAL_NOTICES));
@@ -281,7 +322,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-gray-50/40 text-gray-900 flex flex-col font-sans antialiasedSelection">
+    <div className="min-h-screen bg-[var(--surface-canvas)] text-[var(--text-primary)] flex flex-col font-sans overflow-x-clip pb-16 md:pb-0 transition-colors duration-200">
       
       {/* Dynamic Navbar */}
       <Navbar 
@@ -306,19 +347,19 @@ export default function App() {
           if (firstNotice.id === "1" || firstNotice.title.includes("AIアニメ精密診断システム") || firstNotice.title.includes("一般公開")) {
             displayTitle = "AI Anime Precision Diagnosis System v2.5 Public Release";
             displayContent = "Gemini AI's advanced personality analysis is synchronized with real-time AniList database. 15 questions to find your ultimate anime match.";
-          } else if (firstNotice.id === "2" || firstNotice.title.includes("動画配信サービス") || firstNotice.title.includes("アフィリエイト")) {
-            displayTitle = "Streaming Service Partnership Started (DMM TV, U-NEXT, etc.)";
-            displayContent = "One-click safe redirection and free trial registration now open on anime detail pages.";
+          } else if (firstNotice.id === "2" || firstNotice.title.includes("動画配信サービス") || firstNotice.title.includes("視聴ガイド")) {
+            displayTitle = "Official Streaming Guide Now Available on Detail Pages";
+            displayContent = "Easily check and access major streaming services such as DMM TV, U-NEXT, and dAnime Store from each anime page.";
           }
         }
 
         return (
-          <div className="bg-gradient-to-r from-rose-50 to-violet-50 border-b border-rose-100/40 py-2.5 px-4 text-center text-xs text-rose-600 font-semibold backdrop-blur-sm">
-            <div className="mx-auto max-w-7xl flex items-center justify-center space-x-2">
-              <span className="inline-block bg-rose-500 text-white font-black px-1.5 py-0.5 rounded text-[10px] uppercase tracking-wider scale-90">
+          <div className="bg-gradient-to-r from-rose-50 to-violet-50 dark:from-rose-950/40 dark:to-violet-950/40 border-b border-rose-200/60 dark:border-rose-500/20 py-2 px-3 sm:px-4 text-center text-xs text-rose-700 dark:text-rose-200 font-semibold">
+            <div className="mx-auto max-w-7xl flex items-center justify-center gap-2 min-w-0">
+              <span className="inline-block shrink-0 bg-rose-500 text-white font-bold px-2 py-0.5 rounded text-[10px] uppercase tracking-wider">
                 {lang === "en" ? "Notice" : "お知らせ"}
               </span>
-              <span className="truncate">{displayTitle} — {displayContent}</span>
+              <span className="truncate min-w-0">{displayTitle} — {displayContent}</span>
             </div>
           </div>
         );
@@ -401,10 +442,16 @@ export default function App() {
                 saveNotices={saveNotices}
                 ads={ads}
                 saveAds={saveAds}
-                isAdminAuthenticated={isAdminAuthenticated}
-                setIsAdminAuthenticated={setIsAdminAuthenticated}
+                adminToken={adminToken}
+                setAdminToken={setAdminToken}
               />
             )}
+
+            {currentView === "privacy" && <PrivacyPolicyView setView={setView} />}
+
+            {currentView === "about" && <AboutView setView={setView} />}
+
+            {currentView === "contact" && <ContactView setView={setView} />}
           </motion.div>
         </AnimatePresence>
       </main>

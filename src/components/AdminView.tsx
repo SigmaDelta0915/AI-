@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from "react";
-import { Settings, RefreshCw, Plus, Trash2, ShieldAlert, Check, Newspaper, Award, HelpCircle, Eye, Lock, KeyRound, LogOut, Loader2, Sparkles, Play, Wrench, Globe, Search, FileText, Copy, ExternalLink } from "lucide-react";
+import React, { useState, useEffect, useCallback } from "react";
+import { Settings, RefreshCw, Plus, Trash2, ShieldAlert, Check, Newspaper, Award, HelpCircle, Lock, KeyRound, LogOut, Loader2, Sparkles, Play, Wrench, Globe, Search, FileText, Copy, ExternalLink } from "lucide-react";
 import { AdConfiguration, Notice } from "../types";
 import { motion } from "motion/react";
 import { safeJsonResponse } from "../services/animeService";
@@ -10,24 +10,47 @@ interface AdminViewProps {
   saveNotices: (list: Notice[]) => void;
   ads: AdConfiguration[];
   saveAds: (list: AdConfiguration[]) => void;
-  isAdminAuthenticated: boolean;
-  setIsAdminAuthenticated: (auth: boolean) => void;
+  adminToken: string | null;
+  setAdminToken: (token: string | null) => void;
 }
 
-export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminAuthenticated, setIsAdminAuthenticated }: AdminViewProps) {
+interface AdminStatus {
+  configured: boolean;
+  canBootstrap: boolean;
+  isServerless: boolean;
+  envManaged: boolean;
+}
+
+function isSafeHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+export default function AdminView({
+  notices,
+  saveNotices,
+  ads,
+  saveAds,
+  adminToken,
+  setAdminToken,
+}: AdminViewProps) {
   const { lang } = useLanguage();
+  const isAdminAuthenticated = Boolean(adminToken);
+
   const [successMsg, setSuccessMsg] = useState("");
   const [clearingCache, setClearingCache] = useState(false);
   const [activeTab, setActiveTab] = useState<"ai-studio" | "notices" | "ads" | "seo" | "system">("ai-studio");
 
-  // Authentication state
-  const [passcodeInput, setPasscodeInput] = useState(() => {
-    try {
-      return sessionStorage.getItem("active_admin_passcode") || "";
-    } catch {
-      return "";
-    }
-  });
+  // Auth & first-run bootstrap state (never persisted to sessionStorage/localStorage)
+  const [adminStatus, setAdminStatus] = useState<AdminStatus | null>(null);
+  const [statusLoading, setStatusLoading] = useState(true);
+  const [passcodeInput, setPasscodeInput] = useState("");
+  const [bootstrapPasscode, setBootstrapPasscode] = useState("");
+  const [bootstrapConfirm, setBootstrapConfirm] = useState("");
   const [authError, setAuthError] = useState("");
   const [isAuthenticating, setIsAuthenticating] = useState(false);
 
@@ -40,14 +63,20 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
   const [editAdTitle, setEditAdTitle] = useState("");
   const [editAdDesc, setEditAdDesc] = useState("");
   const [editAdLink, setEditAdLink] = useState("");
+  const [adError, setAdError] = useState("");
 
   // AI Studio Configuration state
-  const [promptTemplate, setPromptTemplate] = useState("");
   const [promptTemplateInput, setPromptTemplateInput] = useState("");
-  const [currentPasscode, setCurrentPasscode] = useState("");
+  const [currentPasscodeConfirm, setCurrentPasscodeConfirm] = useState("");
   const [newPasscode, setNewPasscode] = useState("");
   const [newPasscodeConfirm, setNewPasscodeConfirm] = useState("");
   const [gscTagInput, setGscTagInput] = useState("");
+  const [envManagedPasscode, setEnvManagedPasscode] = useState(false);
+  const [isServerlessEnv, setIsServerlessEnv] = useState(false);
+  const [cacheStats, setCacheStats] = useState<{ anilistEntries: number; translationEntries: number }>({
+    anilistEntries: 0,
+    translationEntries: 0,
+  });
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [isSavingConfig, setIsSavingConfig] = useState(false);
   const [configError, setConfigError] = useState("");
@@ -58,7 +87,7 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
     "2": "休日の夜に、自分の部屋を暗くして一気見する",
     "3": "緻密な設定、頭脳戦、少しダークな世界観、心に残るメッセージ性",
   });
-  const [testCategoryScores, setTestCategoryScores] = useState<{ [key: string]: number }>({
+  const [testCategoryScores] = useState<{ [key: string]: number }>({
     "ファンタジー": 8,
     "SF・メカ": 9,
     "サスペンス": 7,
@@ -68,33 +97,60 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
   const [isRunningPlayground, setIsRunningPlayground] = useState(false);
   const [playgroundError, setPlaygroundError] = useState("");
 
-  // Load configuration if authenticated
-  useEffect(() => {
-    if (isAdminAuthenticated) {
-      fetchConfig();
+  const fetchAdminStatus = useCallback(async () => {
+    setStatusLoading(true);
+    try {
+      const res = await fetch("/api/admin/status");
+      const parsed = await safeJsonResponse<AdminStatus>(res);
+      if (parsed.ok && parsed.data) {
+        setAdminStatus(parsed.data);
+      } else {
+        setAdminStatus({ configured: false, canBootstrap: false, isServerless: false, envManaged: false });
+      }
+    } catch {
+      setAdminStatus({ configured: false, canBootstrap: false, isServerless: false, envManaged: false });
+    } finally {
+      setStatusLoading(false);
     }
-  }, [isAdminAuthenticated]);
+  }, []);
 
-  const fetchConfig = async () => {
-    const activePasscode = passcodeInput || sessionStorage.getItem("active_admin_passcode") || "admin2026";
+  const fetchConfig = useCallback(async () => {
+    if (!adminToken) return;
     try {
       const res = await fetch("/api/admin/config/get", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ passcode: activePasscode }),
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
       });
+      if (res.status === 401) {
+        setAdminToken(null);
+        setAuthError("セッションの有効期限が切れました。再度ログインしてください。");
+        return;
+      }
       const parsed = await safeJsonResponse(res);
       if (parsed.ok && parsed.data) {
-        setPromptTemplate(parsed.data.promptTemplate);
-        setPromptTemplateInput(parsed.data.promptTemplate);
-        setCurrentPasscode(parsed.data.currentPasscode);
+        setPromptTemplateInput(parsed.data.promptTemplate || "");
         setGscTagInput(parsed.data.gscVerificationTag || "");
-        sessionStorage.setItem("active_admin_passcode", parsed.data.currentPasscode);
+        setEnvManagedPasscode(Boolean(parsed.data.envManagedPasscode));
+        setIsServerlessEnv(Boolean(parsed.data.isServerless));
+        if (parsed.data.cacheStats) {
+          setCacheStats(parsed.data.cacheStats);
+        }
       }
     } catch (err) {
       console.error("Failed to load prompt config:", err);
     }
-  };
+  }, [adminToken, setAdminToken]);
+
+  useEffect(() => {
+    if (!isAdminAuthenticated) {
+      fetchAdminStatus();
+    } else {
+      fetchConfig();
+    }
+  }, [isAdminAuthenticated, fetchAdminStatus, fetchConfig]);
 
   // Handle Server-side Passcode Authentication
   const handleLogin = async (e: React.FormEvent) => {
@@ -109,51 +165,92 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
         body: JSON.stringify({ passcode: passcodeInput }),
       });
 
-      const parsed = await safeJsonResponse(res);
-      if (parsed.ok && parsed.data?.authenticated) {
-        setIsAdminAuthenticated(true);
-        try {
-          sessionStorage.setItem("anime_diagnose_admin_auth", "true");
-          sessionStorage.setItem("active_admin_passcode", passcodeInput);
-        } catch (storageErr) {
-          console.error(storageErr);
-        }
+      const parsed = await safeJsonResponse<{ authenticated: boolean; token?: string }>(res);
+      if (parsed.ok && parsed.data?.authenticated && parsed.data.token) {
+        setAdminToken(parsed.data.token);
+        setPasscodeInput("");
       } else {
-        setAuthError(parsed.errorMsg || "認証に失敗しました（静的ホスティング環境では /api サーバーが動作していない可能性があります）。");
+        setAuthError(parsed.errorMsg || "認証に失敗しました。");
       }
-    } catch (err) {
+    } catch {
       setAuthError("認証サーバーへの通信エラーが発生しました。");
     } finally {
       setIsAuthenticating(false);
     }
   };
 
-  const handleLogout = () => {
-    setIsAdminAuthenticated(false);
+  // Handle One-time First-Run Admin Setup when ADMIN_PASSCODE is unset locally
+  const handleBootstrap = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError("");
+
+    if (bootstrapPasscode.trim().length < 8) {
+      setAuthError("パスコードは8文字以上で設定してください。");
+      return;
+    }
+    if (bootstrapPasscode !== bootstrapConfirm) {
+      setAuthError("パスコードと確認用パスコードが一致しません。");
+      return;
+    }
+
+    setIsAuthenticating(true);
     try {
-      sessionStorage.removeItem("anime_diagnose_admin_auth");
-      sessionStorage.removeItem("active_admin_passcode");
-    } catch (storageErr) {
-      console.error(storageErr);
+      const res = await fetch("/api/admin/bootstrap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ passcode: bootstrapPasscode }),
+      });
+      const parsed = await safeJsonResponse<{ authenticated: boolean; token?: string }>(res);
+      if (parsed.ok && parsed.data?.authenticated && parsed.data.token) {
+        setAdminToken(parsed.data.token);
+        setBootstrapPasscode("");
+        setBootstrapConfirm("");
+      } else {
+        setAuthError(parsed.errorMsg || "初期セットアップに失敗しました。");
+      }
+    } catch {
+      setAuthError("サーバーへの通信エラーが発生しました。");
+    } finally {
+      setIsAuthenticating(false);
     }
   };
 
-  // Save Config to Server (Updates Prompt and/or Passcode)
+  const handleLogout = async () => {
+    const token = adminToken;
+    setAdminToken(null);
+    setPasscodeInput("");
+    if (token) {
+      try {
+        await fetch("/api/admin/logout", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      } catch {
+        // Ignore network errors on logout
+      }
+    }
+  };
+
+  // Save Config to Server (Updates Prompt, GSC tag, and/or Passcode)
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!adminToken) return;
     setConfigError("");
     setIsSavingConfig(true);
 
-    const activePasscode = sessionStorage.getItem("active_admin_passcode") || passcodeInput || "admin2026";
-
     if (newPasscode) {
+      if (!currentPasscodeConfirm) {
+        setConfigError("パスコードを変更するには現在のパスコードを入力してください。");
+        setIsSavingConfig(false);
+        return;
+      }
       if (newPasscode !== newPasscodeConfirm) {
         setConfigError("新しいパスコードと確認用パスコードが一致しません。");
         setIsSavingConfig(false);
         return;
       }
-      if (newPasscode.length < 4) {
-        setConfigError("パスコードは4文字以上で設定してください。");
+      if (newPasscode.trim().length < 8) {
+        setConfigError("新しいパスコードは8文字以上で設定してください。");
         setIsSavingConfig(false);
         return;
       }
@@ -162,21 +259,32 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
     try {
       const res = await fetch("/api/admin/config/update", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
         body: JSON.stringify({
-          passcode: activePasscode,
+          currentPasscode: newPasscode ? currentPasscodeConfirm : undefined,
           newPasscode: newPasscode || undefined,
           newPromptTemplate: promptTemplateInput,
           newGscTag: gscTagInput,
         }),
       });
 
-      const parsed = await safeJsonResponse(res);
+      if (res.status === 401) {
+        setAdminToken(null);
+        setAuthError("セッションの有効期限が切れました。再度ログインしてください。");
+        return;
+      }
+
+      const parsed = await safeJsonResponse<{ success: boolean; passcodeChanged?: boolean; token?: string }>(res);
       if (parsed.ok) {
         setSuccessMsg("AIプロンプトおよびセキュリティ設定を正常に更新しました！");
+        if (parsed.data?.token) {
+          setAdminToken(parsed.data.token);
+        }
         if (newPasscode) {
-          sessionStorage.setItem("active_admin_passcode", newPasscode);
-          setPasscodeInput(newPasscode);
+          setCurrentPasscodeConfirm("");
           setNewPasscode("");
           setNewPasscodeConfirm("");
         }
@@ -185,32 +293,39 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
       } else {
         setConfigError(parsed.errorMsg || "設定の保存に失敗しました。");
       }
-    } catch (err) {
+    } catch {
       setConfigError("通信エラーにより、保存処理を完了できませんでした。");
     } finally {
       setIsSavingConfig(false);
     }
   };
 
-  // Test Diagnose with current input prompt in real-time (AI Studio Simulation)
+  // Test Diagnose with current input prompt in real-time
   const handleRunPlayground = async () => {
+    if (!adminToken) return;
     setPlaygroundError("");
     setPlaygroundResult(null);
     setIsRunningPlayground(true);
 
-    const activePasscode = sessionStorage.getItem("active_admin_passcode") || passcodeInput || "admin2026";
-
     try {
       const res = await fetch("/api/admin/test-diagnose", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
         body: JSON.stringify({
-          passcode: activePasscode,
           testPromptTemplate: promptTemplateInput,
           testAnswers,
           testCategoryScores,
         }),
       });
+
+      if (res.status === 401) {
+        setAdminToken(null);
+        setAuthError("セッションの有効期限が切れました。再度ログインしてください。");
+        return;
+      }
 
       const parsed = await safeJsonResponse(res);
       if (parsed.ok && parsed.data) {
@@ -220,22 +335,45 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
       } else {
         setPlaygroundError(parsed.errorMsg || "AIプレイグラウンド実行エラーが発生しました。");
       }
-    } catch (err) {
+    } catch {
       setPlaygroundError("Gemini AIサーバーへの通信エラーが発生しました。プロンプト構文やAPI制限を確認してください。");
     } finally {
       setIsRunningPlayground(false);
     }
   };
 
-  // Simulated Cache Clearing
-  const handleClearCache = () => {
+  // Real Server Cache Clearing
+  const handleClearCache = async () => {
+    if (!adminToken) return;
     setClearingCache(true);
     setSuccessMsg("");
-    setTimeout(() => {
+    try {
+      const res = await fetch("/api/admin/cache/clear", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+        },
+      });
+      if (res.status === 401) {
+        setAdminToken(null);
+        setAuthError("セッションの有効期限が切れました。再度ログインしてください。");
+        return;
+      }
+      const parsed = await safeJsonResponse<{
+        success: boolean;
+        clearedAnilist: number;
+        clearedTranslations: number;
+      }>(res);
+      if (parsed.ok) {
+        setCacheStats({ anilistEntries: 0, translationEntries: 0 });
+        setSuccessMsg(
+          `サーバーキャッシュを更新しました（作品: ${parsed.data?.clearedAnilist ?? 0}件 / 翻訳: ${parsed.data?.clearedTranslations ?? 0}件をクリア）。`
+        );
+        setTimeout(() => setSuccessMsg(""), 4000);
+      }
+    } finally {
       setClearingCache(false);
-      setSuccessMsg("作品メタデータおよびAniListキャッシュの全更新が完了しました。");
-      setTimeout(() => setSuccessMsg(""), 4000);
-    }, 1500);
+    }
   };
 
   // Add Announcement Notice
@@ -253,7 +391,7 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
     saveNotices([created, ...notices]);
     setNewNoticeTitle("");
     setNewNoticeContent("");
-    setSuccessMsg("新しいお知らせを配信しました。");
+    setSuccessMsg("新しいお知らせを配信しました（※現在はブラウザ内保存）。");
     setTimeout(() => setSuccessMsg(""), 3000);
   };
 
@@ -264,18 +402,24 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
     setTimeout(() => setSuccessMsg(""), 3000);
   };
 
-  // Save Ad Modification
+  // Save Ad Modification with URL scheme validation
   const handleSaveAdChanges = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editAdId) return;
+    setAdError("");
+
+    if (!isSafeHttpUrl(editAdLink)) {
+      setAdError("リンク先URLは有効な https:// または http:// 形式で入力してください。");
+      return;
+    }
 
     const updated = (ads || []).map((ad) => {
       if (ad && ad.id === editAdId) {
         return {
           ...ad,
-          title: editAdTitle,
-          description: editAdDesc,
-          linkUrl: editAdLink,
+          title: editAdTitle.trim(),
+          description: editAdDesc.trim(),
+          linkUrl: editAdLink.trim(),
         };
       }
       return ad;
@@ -288,6 +432,7 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
   };
 
   const handleEditAd = (ad: AdConfiguration) => {
+    setAdError("");
     setEditAdId(ad.id);
     setEditAdTitle(ad.title);
     setEditAdDesc(ad.description);
@@ -310,7 +455,9 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
             <h2 className="text-xl font-extrabold text-gray-950 dark:text-slate-100">管理者認証</h2>
             <p className="text-xs text-gray-400">
               この画面は開発者・運営者専用です。<br />
-              設定を変更するにはパスコードを入力してください。
+              {adminStatus?.canBootstrap
+                ? "初回利用のため、8文字以上の管理者パスコードを設定してください。"
+                : "設定を変更するには管理者パスコードを入力してください。"}
             </p>
           </div>
 
@@ -321,41 +468,114 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
             </div>
           )}
 
-          <form onSubmit={handleLogin} className="space-y-4 text-left">
-            <div className="space-y-1.5">
-              <label className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">
-                パスコード
-              </label>
-              <div className="relative">
-                <input
-                  type="password"
-                  placeholder="パスコードを入力してください..."
-                  value={passcodeInput}
-                  onChange={(e) => setPasscodeInput(e.target.value)}
-                  className="w-full text-xs pl-10 pr-4 py-3 rounded-xl border border-gray-200 outline-none focus:border-rose-400 focus:ring-2 focus:ring-rose-500/10 text-gray-800 transition-all font-medium"
-                  disabled={isAuthenticating}
-                  required
-                />
-                <KeyRound className="absolute left-3.5 top-3 h-4.5 w-4.5 text-gray-400" />
-              </div>
+          {statusLoading ? (
+            <div className="py-8 flex flex-col items-center justify-center space-y-2 text-gray-400">
+              <Loader2 className="h-6 w-6 animate-spin text-rose-500" />
+              <span className="text-xs">認証状態を確認しています...</span>
             </div>
+          ) : adminStatus && !adminStatus.configured && !adminStatus.canBootstrap ? (
+            <div className="p-4 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/40 rounded-2xl text-left text-xs text-amber-800 dark:text-amber-300 space-y-2">
+              <p className="font-bold flex items-center space-x-1.5">
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                <span>管理者パスコードが未設定です</span>
+              </p>
+              <p className="leading-relaxed">
+                セキュリティ保護のため、既定パスコードによるログインは無効化されています。本番環境（Netlify）の環境変数に <code className="font-mono font-bold">ADMIN_PASSCODE</code> を設定してください。
+              </p>
+            </div>
+          ) : adminStatus?.canBootstrap ? (
+            <form onSubmit={handleBootstrap} className="space-y-4 text-left">
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">
+                  初回管理者パスコード（8文字以上）
+                </label>
+                <div className="relative">
+                  <input
+                    type="password"
+                    placeholder="8文字以上の強固なパスコードを設定..."
+                    value={bootstrapPasscode}
+                    onChange={(e) => setBootstrapPasscode(e.target.value)}
+                    className="w-full text-xs pl-10 pr-4 py-3 rounded-xl border border-gray-200 dark:border-slate-800 dark:bg-slate-900 outline-none focus:border-rose-400 focus:ring-2 focus:ring-rose-500/10 text-gray-800 dark:text-slate-100 transition-all font-medium"
+                    disabled={isAuthenticating}
+                    minLength={8}
+                    required
+                  />
+                  <KeyRound className="absolute left-3.5 top-3 h-4.5 w-4.5 text-gray-400" />
+                </div>
+              </div>
 
-            <button
-              type="submit"
-              disabled={isAuthenticating}
-              className="w-full py-3 bg-gray-900 hover:bg-gray-800 disabled:bg-gray-400 text-white rounded-xl text-xs font-bold transition-all flex items-center justify-center space-x-2 shadow-md"
-              id="admin-login-submit"
-            >
-              {isAuthenticating ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>認証確認中...</span>
-                </>
-              ) : (
-                <span>認証する</span>
-              )}
-            </button>
-          </form>
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">
+                  パスコード確認
+                </label>
+                <div className="relative">
+                  <input
+                    type="password"
+                    placeholder="確認のためもう一度入力..."
+                    value={bootstrapConfirm}
+                    onChange={(e) => setBootstrapConfirm(e.target.value)}
+                    className="w-full text-xs pl-10 pr-4 py-3 rounded-xl border border-gray-200 dark:border-slate-800 dark:bg-slate-900 outline-none focus:border-rose-400 focus:ring-2 focus:ring-rose-500/10 text-gray-800 dark:text-slate-100 transition-all font-medium"
+                    disabled={isAuthenticating}
+                    minLength={8}
+                    required
+                  />
+                  <KeyRound className="absolute left-3.5 top-3 h-4.5 w-4.5 text-gray-400" />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={isAuthenticating}
+                className="w-full py-3 bg-rose-500 hover:bg-rose-600 disabled:bg-gray-400 text-white rounded-xl text-xs font-bold transition-all flex items-center justify-center space-x-2 shadow-md"
+                id="admin-bootstrap-submit"
+              >
+                {isAuthenticating ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>設定中...</span>
+                  </>
+                ) : (
+                  <span>管理者パスコードを設定して開始</span>
+                )}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleLogin} className="space-y-4 text-left">
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">
+                  パスコード
+                </label>
+                <div className="relative">
+                  <input
+                    type="password"
+                    placeholder="パスコードを入力してください..."
+                    value={passcodeInput}
+                    onChange={(e) => setPasscodeInput(e.target.value)}
+                    className="w-full text-xs pl-10 pr-4 py-3 rounded-xl border border-gray-200 dark:border-slate-800 dark:bg-slate-900 outline-none focus:border-rose-400 focus:ring-2 focus:ring-rose-500/10 text-gray-800 dark:text-slate-100 transition-all font-medium"
+                    disabled={isAuthenticating}
+                    required
+                  />
+                  <KeyRound className="absolute left-3.5 top-3 h-4.5 w-4.5 text-gray-400" />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={isAuthenticating}
+                className="w-full py-3 bg-gray-900 hover:bg-gray-800 dark:bg-rose-500 dark:hover:bg-rose-600 disabled:bg-gray-400 text-white rounded-xl text-xs font-bold transition-all flex items-center justify-center space-x-2 shadow-md"
+                id="admin-login-submit"
+              >
+                {isAuthenticating ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>認証確認中...</span>
+                  </>
+                ) : (
+                  <span>認証する</span>
+                )}
+              </button>
+            </form>
+          )}
         </motion.div>
       </div>
     );
@@ -666,8 +886,14 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
               </p>
             </div>
 
+            {adError && (
+              <div className="p-3 bg-rose-50 dark:bg-rose-950/20 text-rose-600 rounded-xl text-xs font-bold border border-rose-100 dark:border-rose-900/30 flex items-start space-x-2">
+                <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{adError}</span>
+              </div>
+            )}
+
             {editAdId && (
-              /* Ad Edit Sub-form */
               <form onSubmit={handleSaveAdChanges} className="p-5 border border-rose-100 dark:border-rose-900/30 bg-rose-50/10 dark:bg-rose-950/10 rounded-2xl space-y-4">
                 <h3 className="text-sm font-bold text-rose-600 dark:text-rose-400">アフィリエイト広告スロットの編集</h3>
                 <div className="grid gap-4 sm:grid-cols-2">
@@ -682,9 +908,9 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-[11px] font-bold text-gray-400">紹介アフィリエイトリンク先</label>
+                    <label className="text-[11px] font-bold text-gray-400">紹介アフィリエイトリンク先（https://）</label>
                     <input
-                      type="text"
+                      type="url"
                       value={editAdLink}
                       onChange={(e) => setEditAdLink(e.target.value)}
                       className="w-full rounded-xl border border-gray-200/80 dark:border-slate-800 bg-white dark:bg-slate-950 py-2.5 px-3 text-xs text-gray-800 dark:text-slate-200 outline-none"
@@ -1032,7 +1258,9 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
                   <span>管理者用パスコードの変更</span>
                 </h2>
                 <p className="text-[11px] text-gray-400 leading-relaxed">
-                  管理画面（`/admin`）に入るためのパスワード（パスコード）を変更します。
+                  {isServerlessEnv || envManagedPasscode
+                    ? "本番サーバーレス環境での恒久変更は、Netlify の環境変数 ADMIN_PASSCODE を更新してください（ここでの変更は現在の実行プロセスにのみ一時反映されます）。"
+                    : "管理画面（/admin）に入るためのパスコード（8文字以上）を変更します。"}
                 </p>
               </div>
 
@@ -1045,10 +1273,20 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
 
               <form onSubmit={handleSaveConfig} className="space-y-3.5">
                 <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">新しいパスコード</label>
+                  <label className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">現在のパスコード</label>
                   <input
                     type="password"
-                    placeholder="新しいパスコード（4文字以上）..."
+                    placeholder="現在のパスコードを入力..."
+                    value={currentPasscodeConfirm}
+                    onChange={(e) => setCurrentPasscodeConfirm(e.target.value)}
+                    className="w-full rounded-xl border border-gray-200/80 dark:border-slate-800 bg-gray-50/50 dark:bg-slate-900/30 py-2.5 px-3 text-xs outline-none text-gray-800 dark:text-slate-200"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">新しいパスコード（8文字以上）</label>
+                  <input
+                    type="password"
+                    placeholder="新しいパスコード（8文字以上）..."
                     value={newPasscode}
                     onChange={(e) => setNewPasscode(e.target.value)}
                     className="w-full rounded-xl border border-gray-200/80 dark:border-slate-800 bg-gray-50/50 dark:bg-slate-900/30 py-2.5 px-3 text-xs outline-none text-gray-800 dark:text-slate-200"
@@ -1092,13 +1330,14 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
               
               <div className="space-y-4">
                 <p className="text-xs text-gray-500 leading-relaxed">
-                  AniListの各種メタデータ（タイトル、ジャンル、制作会社など）は高速表示のためメモリ内及びローカルキャッシュされています。
-                  新作アニメ情報を新しく強制取り込み、同期不整合を解消するためにクリアを実行できます。
+                  AniListの各種メタデータ（タイトル、ジャンル、制作会社など）と日本語翻訳は高速表示のためサーバーメモリキャッシュされています。
+                  最新情報を再取得したい場合はキャッシュクリアを実行できます。
                 </p>
 
                 <div className="rounded-xl bg-gray-50 dark:bg-slate-900 p-4 text-xs space-y-2 border border-gray-100 dark:border-slate-900 text-gray-600 dark:text-slate-400 font-medium">
                   <p>● キャッシュ状態: <span className="font-bold text-emerald-600">正常 (アクティブ)</span></p>
-                  <p>● メモリ保持: <span className="font-bold">約 120 作品のGraphQL結果</span></p>
+                  <p>● AniListキャッシュ: <span className="font-bold">{cacheStats.anilistEntries} クエリ保持</span></p>
+                  <p>● 翻訳キャッシュ: <span className="font-bold">{cacheStats.translationEntries} 作品保持</span></p>
                 </div>
 
                 <button
@@ -1124,7 +1363,7 @@ export default function AdminView({ notices, saveNotices, ads, saveAds, isAdminA
         <div className="space-y-1 leading-relaxed">
           <p className="font-bold">管理者用セキュリティおよびセッション整合性について</p>
           <p>
-            診断エンジン設定（システムプロンプトの調整、シミュレーション実行）および提携広告スロットの配信先は、サーバーの安全なメモリ空間で暗号化・CSRF検証保護が施されたうえで動作しています。パスコードの変更は本セッションから即時適用されます。変更したパスコードを忘れないように保管してください。
+            管理者認証トークンはブラウザの永続領域（localStorage / sessionStorage）には保存されず、メモリ上の署名付きセッションおよびサーバー側の厳格な認証検証によって保護されています。ページ再読み込み時はセキュリティ保護のため再認証が必要です。
           </p>
         </div>
       </div>
